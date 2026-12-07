@@ -27,6 +27,7 @@ final class PithAppModel {
     private(set) var recordingUsesHold = false
     private(set) var recordingTriggerTitle = "Fn"
     var sessionMode: DictationMode { recordedMode }
+    var hasAskSelection: Bool { recordedAskContext.selectedText != nil }
     private(set) var completionDisposition = CompletionDisposition.copyNeeded
     private var presentationDismissed = false
     var presentation: SessionPresentation {
@@ -423,17 +424,32 @@ final class PithAppModel {
         }
     }
 
-    func stopRecordingAndProcess() {
+    func stopRecordingAndProcess(reachedLimit: Bool = false) {
         guard phase == .recording, let id = session.sessionID else { return }
         meterTask?.cancel()
         inputLevel = 0
         do {
-            audioURL = try recorder.stop()
-            guard let audioURL else { return }
+            let recorded = try recorder.stop()
+            switch RecordingGuard.validate(duration: recorded.duration, peakLevel: recorded.peakLevel, hasSampled: recorded.hasSampled) {
+            case .tooShort:
+                try? FileManager.default.removeItem(at: recorded.url)
+                session.cancel()
+                interaction.reset()
+                statusMessage = "录音时间过短，已自动取消"
+                notifySessionChange()
+                return
+            case .silent:
+                try? FileManager.default.removeItem(at: recorded.url)
+                fail("未检测到麦克风声音，请检查输入设备或取消静音后重试。", id: id)
+                return
+            case .valid:
+                break
+            }
+            audioURL = recorded.url
             guard session.transition(to: .processing, for: id) else { return }
             if interactionSounds { NSSound(named: "Pop")?.play() }
-            pendingInput = .audio(audioURL)
-            process(.audio(audioURL), id: id)
+            pendingInput = .audio(recorded.url)
+            process(.audio(recorded.url), id: id, reachedRecordingLimit: reachedLimit)
         } catch { fail(error.localizedDescription, id: id) }
     }
 
@@ -493,12 +509,16 @@ final class PithAppModel {
             ? "已复制原始转写" : "复制失败，请选择原始文字手动复制"
     }
 
-    private func process(_ input: ProcessingInput, id: UUID) {
+    private func process(_ input: ProcessingInput, id: UUID, reachedRecordingLimit: Bool = false) {
         guard let apiKey = keychain.read(), !apiKey.isEmpty else {
             fail(PithError.missingAPIKey.localizedDescription, id: id)
             return
         }
-        statusMessage = input.isText ? "正在整理文字，无需重新录音…" : "正在识别，可按 Esc 取消"
+        if reachedRecordingLimit {
+            statusMessage = "已达 5 分钟录音上限，正在识别并处理…"
+        } else {
+            statusMessage = input.isText ? "正在整理文字，无需重新录音…" : "正在识别，可按 Esc 取消"
+        }
         notifySessionChange()
         let provider = ProviderClient(configuration: configuration, apiKey: apiKey)
         let selectedMode = recordedMode
@@ -692,6 +712,10 @@ final class PithAppModel {
                 let sample = recorder.sample()
                 recordingDuration = sample.duration
                 inputLevel = sample.level
+                if RecordingGuard.reachedMaximumDuration(sample.duration) {
+                    stopRecordingAndProcess(reachedLimit: true)
+                    return
+                }
                 do { try await Task.sleep(for: .milliseconds(100)) }
                 catch { return }
             }

@@ -2,10 +2,20 @@ import AVFoundation
 import Foundation
 import PithCore
 
+struct RecordedAudio: Sendable {
+    let url: URL
+    let duration: TimeInterval
+    let peakLevel: Double
+    let hasSampled: Bool
+}
+
 @MainActor
 final class AudioRecorder: NSObject, AVAudioRecorderDelegate {
     private var recorder: AVAudioRecorder?
     private var recordingURL: URL?
+    private var lastDuration: TimeInterval = 0
+    private var peakLevel: Double = 0
+    private var hasSampled = false
 
     func start() async throws {
         try Task.checkCancellation()
@@ -47,6 +57,9 @@ final class AudioRecorder: NSObject, AVAudioRecorderDelegate {
             }
             recordingURL = url
             recorder = newRecorder
+            lastDuration = 0
+            peakLevel = 0
+            hasSampled = false
         } catch {
             try? FileManager.default.removeItem(at: url)
             throw error
@@ -57,19 +70,34 @@ final class AudioRecorder: NSObject, AVAudioRecorderDelegate {
     func sample() -> (duration: TimeInterval, level: Double) {
         guard let recorder, recorder.isRecording else { return (0, 0) }
         recorder.updateMeters()
-        let silenceFloor: Float = -60
-        let decibels = recorder.averagePower(forChannel: 0)
-        let level = Double(max(0, min(1, (decibels - silenceFloor) / -silenceFloor)))
-        return (max(0, recorder.currentTime), level)
+        let level = normalizedLevel(from: recorder)
+        let duration = max(0, recorder.currentTime)
+        lastDuration = max(lastDuration, duration)
+        peakLevel = max(peakLevel, level)
+        hasSampled = true
+        return (duration, level)
     }
 
-    func stop() throws -> URL {
+    func stop() throws -> RecordedAudio {
         guard let recorder, let recordingURL else {
             throw PithError.recording("当前没有正在进行的录音。")
         }
+        // Capture duration and final meter sample BEFORE stop(), because AVAudioRecorder resets currentTime on stop.
+        if recorder.isRecording {
+            recorder.updateMeters()
+            lastDuration = max(lastDuration, max(0, recorder.currentTime))
+            peakLevel = max(peakLevel, normalizedLevel(from: recorder))
+            hasSampled = true
+        }
+        let finalDuration = lastDuration
+        let finalPeak = peakLevel
+        let sampled = hasSampled
         recorder.stop()
         self.recorder = nil
         self.recordingURL = nil
+        lastDuration = 0
+        peakLevel = 0
+        hasSampled = false
         do {
             let attributes = try FileManager.default.attributesOfItem(atPath: recordingURL.path)
             guard (attributes[.size] as? NSNumber)?.intValue ?? 0 > 0 else {
@@ -80,7 +108,7 @@ final class AudioRecorder: NSObject, AVAudioRecorderDelegate {
             try? FileManager.default.removeItem(at: recordingURL)
             throw error
         }
-        return recordingURL
+        return RecordedAudio(url: recordingURL, duration: finalDuration, peakLevel: finalPeak, hasSampled: sampled)
     }
 
     func cancel() {
@@ -88,5 +116,14 @@ final class AudioRecorder: NSObject, AVAudioRecorderDelegate {
         if let recordingURL { try? FileManager.default.removeItem(at: recordingURL) }
         recorder = nil
         recordingURL = nil
+        lastDuration = 0
+        peakLevel = 0
+        hasSampled = false
+    }
+
+    private func normalizedLevel(from recorder: AVAudioRecorder) -> Double {
+        let silenceFloor: Float = -60
+        let decibels = recorder.averagePower(forChannel: 0)
+        return Double(max(0, min(1, (decibels - silenceFloor) / -silenceFloor)))
     }
 }

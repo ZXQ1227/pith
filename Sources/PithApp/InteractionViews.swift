@@ -161,9 +161,9 @@ struct VoiceBarView: View {
     let onDismiss: @MainActor () -> Void
     let onOpenEditor: @MainActor () -> Void
 
-    static func size(for phase: SessionPhase) -> NSSize {
+    static func size(for phase: SessionPhase, mode: DictationMode = .dictate) -> NSSize {
         switch phase {
-        case .recording: NSSize(width: RecordingCapsuleView.width, height: 68)
+        case .recording: NSSize(width: RecordingCapsuleView.width(for: mode), height: 68)
         case .requestingPermission, .processing, .inserting: NSSize(width: ThinkingCapsuleView.width, height: 68)
         default: NSSize(width: 360, height: 128)
         }
@@ -172,8 +172,16 @@ struct VoiceBarView: View {
     var body: some View {
         Group {
             if model.phase == .recording {
-                RecordingCapsuleView(level: model.inputLevel, modeTitle: model.sessionMode.title,
-                                     onCancel: { model.cancel() }, onFinish: { model.stopRecordingAndProcess() })
+                RecordingCapsuleView(
+                    level: model.inputLevel,
+                    duration: model.recordingDuration,
+                    mode: model.sessionMode,
+                    targetLanguage: model.recordingTargetLanguage,
+                    hasAskSelection: model.hasAskSelection,
+                    onSelectLanguage: { model.recordingTargetLanguage = $0 },
+                    onCancel: { model.cancel() },
+                    onFinish: { model.stopRecordingAndProcess() }
+                )
                     .contextMenu {
                         if model.sessionMode == .translate {
                             ForEach(OutputLanguage.allCases) { language in
@@ -188,7 +196,7 @@ struct VoiceBarView: View {
                         }
                     }
                     .help(model.sessionMode == .translate
-                          ? "翻译成 \(model.recordingTargetLanguage.title)；右键更改语言。Fn 完成，Esc 取消。"
+                          ? "翻译成 \(model.recordingTargetLanguage.title)；点击语种标签或右键更改语言。Fn 完成，Esc 取消。"
                           : "\(model.sessionMode.title) · Fn 完成，Esc 取消")
             } else if model.phase.isActive {
                 ThinkingCapsuleView(title: model.phase == .requestingPermission ? "准备中" : "Thinking")
@@ -227,31 +235,108 @@ struct VoiceBarView: View {
 }
 
 struct RecordingCapsuleView: View {
-    static let width: CGFloat = 232
+    static let width: CGFloat = 276
+    static func width(for mode: DictationMode) -> CGFloat {
+        switch mode {
+        case .translate: 316
+        case .ask: 292
+        case .dictate, .rewrite: 276
+        }
+    }
+
     let level: Double
-    let modeTitle: String
+    let duration: TimeInterval
+    let mode: DictationMode
+    let targetLanguage: OutputLanguage
+    let hasAskSelection: Bool
+    let onSelectLanguage: @MainActor (OutputLanguage) -> Void
     let onCancel: @MainActor () -> Void
     let onFinish: @MainActor () -> Void
 
     var body: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
             Button(action: onCancel) {
-                Image(systemName: "xmark").font(.system(size: 22, weight: .medium))
-                    .foregroundStyle(.white).frame(width: 46, height: 46)
-                    .background(.white.opacity(0.25), in: Circle())
+                Image(systemName: "xmark").font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(.white).frame(width: 44, height: 44)
+                    .background(.white.opacity(0.22), in: Circle())
             }.accessibilityLabel("取消录音")
-            AudioWaveformView(level: level).frame(width: 88, height: 34)
+
+            VStack(spacing: 5) {
+                HStack(spacing: 6) {
+                    modeBadge
+                    Text(durationText(duration))
+                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                        .foregroundStyle(RecordingGuard.isApproachingLimit(duration) ? Color.orange : .white.opacity(0.68))
+                }
+                AudioWaveformView(level: level).frame(width: 112, height: 22)
+            }
+            .frame(maxWidth: .infinity)
+
             Button(action: onFinish) {
-                Image(systemName: "checkmark").font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(.black).frame(width: 46, height: 46)
+                Image(systemName: "checkmark").font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(.black).frame(width: 44, height: 44)
                     .background(.white, in: Circle())
             }.accessibilityLabel("结束录音")
         }
-        .buttonStyle(.plain).padding(8)
-        .frame(width: Self.width, height: 68)
+        .buttonStyle(.plain).padding(.horizontal, 10).padding(.vertical, 8)
+        .frame(width: Self.width(for: mode), height: 68)
         .background(.black, in: Capsule())
         .overlay(Capsule().strokeBorder(.white.opacity(0.38), lineWidth: 2))
-        .accessibilityElement(children: .contain).accessibilityLabel("\(modeTitle)录音中")
+        .accessibilityElement(children: .contain).accessibilityLabel(accessibilityTitle)
+    }
+
+    @ViewBuilder
+    private var modeBadge: some View {
+        switch mode {
+        case .translate:
+            Menu {
+                ForEach(OutputLanguage.allCases) { language in
+                    Button {
+                        onSelectLanguage(language)
+                    } label: {
+                        if language == targetLanguage {
+                            Label(language.title, systemImage: "checkmark")
+                        } else {
+                            Text(language.title)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text("译·\(targetLanguage.shortCode)")
+                    Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+                }
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 7).padding(.vertical, 2)
+                .background(Color.blue.opacity(0.65), in: Capsule())
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .accessibilityLabel("翻译目标语言 \(targetLanguage.title)")
+        case .ask:
+            Text(hasAskSelection ? "问·选区" : "问")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 7).padding(.vertical, 2)
+                .background(Color.green.opacity(hasAskSelection ? 0.65 : 0.45), in: Capsule())
+                .fixedSize()
+        case .dictate, .rewrite:
+            Text(mode.title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.92))
+                .padding(.horizontal, 7).padding(.vertical, 2)
+                .background(.white.opacity(0.18), in: Capsule())
+                .fixedSize()
+        }
+    }
+
+    private var accessibilityTitle: String {
+        switch mode {
+        case .translate: "翻译录音中，目标语言 \(targetLanguage.title)"
+        case .ask: hasAskSelection ? "问任何问题录音中，已读取选中文字" : "问任何问题录音中"
+        case .dictate, .rewrite: "\(mode.title)录音中"
+        }
     }
 }
 

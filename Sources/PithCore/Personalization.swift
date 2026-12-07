@@ -43,6 +43,19 @@ public enum OutputLanguage: String, CaseIterable, Codable, Identifiable, Sendabl
         case .spanish: "Español"
         }
     }
+
+    public var shortCode: String {
+        switch self {
+        case .simplifiedChinese: "简中"
+        case .traditionalChinese: "繁中"
+        case .english: "EN"
+        case .japanese: "日"
+        case .korean: "韩"
+        case .french: "FR"
+        case .german: "DE"
+        case .spanish: "ES"
+        }
+    }
 }
 
 /// Stores vocabulary as data, with limits to keep transcription prompts bounded.

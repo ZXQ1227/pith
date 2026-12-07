@@ -133,7 +133,7 @@ final class PithAppDelegate: NSObject, NSApplicationDelegate {
         let isResult = model.presentation == .resultCard
         let size = isResult
             ? NSSize(width: ResultCardView.width, height: ResultCardView.height(for: model.result?.text ?? ""))
-            : VoiceBarView.size(for: model.phase)
+            : VoiceBarView.size(for: model.phase, mode: model.sessionMode)
         voicePanel?.allowsKeyFocus = isResult
         voicePanel?.title = isResult ? "Pith 结果卡片" : "Pith 录音条"
         voicePanel?.setContentSize(size)
