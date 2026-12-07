@@ -7,6 +7,12 @@ import Testing
 @Suite("Fn Space event consumption")
 struct FunctionKeyMonitorTests {
     @MainActor
+    @Test("prefers HID-level event tap ahead of WindowServer Globe handling with session fallback")
+    func prefersHIDEventTap() {
+        #expect(FunctionKeyMonitor.preferredTapLocations == [.cghidEventTap, .cgSessionEventTap])
+    }
+
+    @MainActor
     @Test("Space down, repeats and up are consumed regardless of release order", arguments: [true, false])
     func noSpaceLeaks(releaseFunctionFirst: Bool) async throws {
         var intents: [ShortcutIntent] = []

@@ -7,8 +7,13 @@ import PithCore
 /// Handles only Fn gesture metadata; typed characters are neither read nor retained.
 @MainActor
 final class FunctionKeyMonitor {
+    /// HID-level tap intercepts Fn before WindowServer triggers Globe/Emoji/Input Source actions;
+    /// session tap remains a fallback if the HID tap cannot be created.
+    static let preferredTapLocations: [CGEventTapLocation] = [.cghidEventTap, .cgSessionEventTap]
+
     private static let ordinaryKeys = (CGKeyCode(0)..<128).filter { !(54...63).contains($0) }
     private var tap: CFMachPort?
+    private(set) var activeTapLocation: CGEventTapLocation?
     private var source: CFRunLoopSource?
     private var gesture = FunctionKeyGesture()
     private let onTrigger: @MainActor (ShortcutIntent) -> Void
@@ -47,13 +52,30 @@ final class FunctionKeyMonitor {
         let mask = (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
             | (CGEventMask(1) << CGEventType.keyDown.rawValue)
             | (CGEventMask(1) << CGEventType.keyUp.rawValue)
-        guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
-                                          options: .defaultTap, eventsOfInterest: mask, callback: { _, type, event, context in
+        let callback: CGEventTapCallBack = { _, type, event, context in
             guard let context else { return Unmanaged.passUnretained(event) }
             let monitor = Unmanaged<FunctionKeyMonitor>.fromOpaque(context).takeUnretainedValue()
             let consumed = MainActor.assumeIsolated { monitor.handle(type, event: event) }
             return consumed ? nil : Unmanaged.passUnretained(event)
-        }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
+        }
+        let userInfo = Unmanaged.passUnretained(self).toOpaque()
+        var createdPort: CFMachPort?
+        var createdLocation: CGEventTapLocation?
+        for location in Self.preferredTapLocations {
+            if let candidate = CGEvent.tapCreate(
+                tap: location,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: mask,
+                callback: callback,
+                userInfo: userInfo
+            ) {
+                createdPort = candidate
+                createdLocation = location
+                break
+            }
+        }
+        guard let port = createdPort, let location = createdLocation else {
             return "无法监听 Fn：请检查辅助功能权限并重新启动 Pith，或使用备用组合键。"
         }
         guard let runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
@@ -61,6 +83,7 @@ final class FunctionKeyMonitor {
             return "Fn 监听启动失败，请重新启动 Pith。"
         }
         tap = port
+        activeTapLocation = location
         source = runLoopSource
         CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
         CGEvent.tapEnable(tap: port, enable: true)
@@ -77,6 +100,7 @@ final class FunctionKeyMonitor {
         if let tap { CFMachPortInvalidate(tap) }
         source = nil
         tap = nil
+        activeTapLocation = nil
     }
 
     func resetGesture() {
