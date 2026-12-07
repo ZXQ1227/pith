@@ -20,7 +20,7 @@
 3. **Voice-directed text editing**: Select existing text, invoke the voice editing mode, and describe how it should be rewritten. Pith can also answer questions about the selected text.
 4. **Text insertion**: Pith records the target input context and attempts to insert the processed text back into the original field. If safe insertion is unavailable, the result is retained for copying.
 5. **Personal vocabulary**: Add names, project terms, and domain vocabulary to a personal dictionary. Whether vocabulary can influence recognition itself depends on the selected transcription provider.
-6. **Configurable providers**: Use macOS Speech Recognition or an API transcription provider. Text cleanup, translation, and Q&A use an OpenAI-compatible Chat Completions API.
+6. **Configurable providers**: Use macOS Speech Recognition or an OpenAI-compatible API transcription provider (optionally on a separate base URL and API key). Text cleanup, translation, and Q&A use an OpenAI-compatible Chat Completions API.
 7. **Local history option**: History is off by default. When enabled, recent text records are stored locally on the Mac.
 
 ## How Pith works
@@ -42,10 +42,10 @@
 
 ## Requirements and availability
 
-- macOS 14+
-- Xcode Command Line Tools with Swift 6 for source builds
+- macOS 14+ (Apple Silicon and Intel universal binary)
+- Prebuilt universal `Pith.dmg` installers are published on GitHub Releases (ad-hoc signed; users must approve Gatekeeper on first launch or clear quarantine).
+- Source builds require Xcode Command Line Tools with Swift 6 (`bash build-dmg.sh` or `bash build-app.sh`).
 - Users provide and configure their own compatible API credentials.
-- The repository currently documents source installation. Do not assume a prebuilt downloadable installer is available.
 
 ## Useful repository pages
 

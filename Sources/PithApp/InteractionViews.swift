@@ -535,6 +535,22 @@ struct SettingsView: View {
                 }
                 Toggle("完成后自动回填原输入框", isOn: $model.automaticallyInsert)
                 Toggle("开始与结束提示音", isOn: $model.interactionSounds)
+                Toggle("登录 Mac 时自动启动 Pith", isOn: Binding(
+                    get: { model.launchAtLoginEnabled },
+                    set: { model.setLaunchAtLogin($0) }
+                ))
+                if model.launchAtLoginStatus == .requiresApproval {
+                    HStack {
+                        Text("需要在「系统设置 → 通用 → 登录项」中允许 Pith。")
+                            .font(.caption).foregroundStyle(.orange)
+                        Spacer()
+                        Button("前往允许") { model.openLoginItemsSettings() }
+                            .controlSize(.small)
+                    }
+                } else if !model.launchAtLoginMessage.isEmpty {
+                    Text(model.launchAtLoginMessage)
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Text("输入位置变化时保留文字供复制；快捷键设置立即生效。")
                     .font(.caption).foregroundStyle(.secondary)
             }

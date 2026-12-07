@@ -25,6 +25,9 @@ final class PithAppModel {
     private(set) var microphoneAuthorized = false
     private(set) var speechAuthorized = false
     private(set) var accessibilityAuthorized = false
+    private(set) var launchAtLoginStatus: LaunchAtLoginStatus = .disabled
+    private(set) var launchAtLoginMessage = ""
+    var launchAtLoginEnabled: Bool { launchAtLoginStatus == .enabled }
     private(set) var shortcutError: String?
     private(set) var shortcutSettingsMessage = ""
     private(set) var additionalShortcuts: [ShortcutBinding]
@@ -92,6 +95,8 @@ final class PithAppModel {
 
     @ObservationIgnored private let recorder = AudioRecorder()
     @ObservationIgnored private let keychain = APIKeyStore()
+    @ObservationIgnored private let launchAtLogin: any LaunchAtLoginControlling = LaunchAtLoginController()
+    @ObservationIgnored private var accessibilityWatcher: AccessibilityPermissionWatcher?
     @ObservationIgnored private let logger = Logger(subsystem: "app.pith.desktop", category: "session")
     @ObservationIgnored private var hotkey: HotkeyController?
     @ObservationIgnored private var interaction = ShortcutInteraction(mode: .toggle)
@@ -149,6 +154,9 @@ final class PithAppModel {
         catch {
             libraryAvailable = false
             libraryMessage = "本地词典和历史读取失败，原文件未改动。请检查文件权限或恢复 library.json 后重新启动。"
+        }
+        accessibilityWatcher = AccessibilityPermissionWatcher { [weak self] in
+            self?.refreshReadiness()
         }
         refreshReadiness()
         rememberFrontmostApplication()
@@ -282,7 +290,31 @@ final class PithAppModel {
         microphoneAuthorized = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         speechAuthorized = SFSpeechRecognizer.authorizationStatus() == .authorized
         accessibilityAuthorized = AXIsProcessTrusted()
+        launchAtLoginStatus = launchAtLogin.currentStatus()
         hotkey?.refreshFunctionKeyAccess()
+        accessibilityWatcher?.sync()
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            try launchAtLogin.setEnabled(enabled)
+            launchAtLoginStatus = launchAtLogin.currentStatus()
+            switch launchAtLoginStatus {
+            case .enabled:
+                launchAtLoginMessage = "已开启登录时自动启动"
+            case .disabled:
+                launchAtLoginMessage = "已关闭登录时自动启动"
+            case .requiresApproval:
+                launchAtLoginMessage = "请在「系统设置 → 通用 → 登录项」中允许 Pith。"
+            }
+        } catch {
+            launchAtLoginStatus = launchAtLogin.currentStatus()
+            launchAtLoginMessage = "无法更新登录自启设置：请从「应用程序」文件夹运行 Pith.app 后重试。"
+        }
+    }
+
+    func openLoginItemsSettings() {
+        launchAtLogin.openSystemSettings()
     }
 
     /// Capture before opening Pith's popover changes the foreground application.
@@ -752,6 +784,7 @@ final class PithAppModel {
     }
 
     func shutdown() {
+        accessibilityWatcher?.stop()
         connectionTestTask?.cancel()
         cancel()
         PasteboardInserter.flushPendingRestore()

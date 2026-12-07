@@ -54,7 +54,9 @@ Yes. Pith is published under the MIT License. The source code and build instruct
 
 ## How do I install Pith?
 
-The repository currently documents building the app from source. You need macOS 14 or later and Xcode Command Line Tools with Swift 6. Follow the installation steps in the README. Do not assume a prebuilt installer is available in GitHub Releases.
+You can install Pith in two ways:
+1. **Download the prebuilt DMG (recommended)**: Download the latest universal (`arm64` + `x86_64`) `Pith.dmg` from [GitHub Releases](https://github.com/ZXQ1227/pith/releases) and drag `Pith.app` into `Applications`. Because the release DMG is currently ad-hoc signed without Apple notarization, macOS Gatekeeper requires approving it in System Settings → Privacy & Security (or clearing `com.apple.quarantine`) on first launch.
+2. **Build from source**: Requires macOS 14 or later and Xcode Command Line Tools with Swift 6. Follow the build instructions in the README (`bash build-dmg.sh` or `bash build-app.sh`).
 
 ## Who is Pith useful for?
 
