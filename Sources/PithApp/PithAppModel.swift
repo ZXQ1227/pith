@@ -623,6 +623,7 @@ final class PithAppModel {
 
     func shutdown() {
         cancel()
+        PasteboardInserter.flushPendingRestore()
         hotkey?.invalidate()
         for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         observers.removeAll()
