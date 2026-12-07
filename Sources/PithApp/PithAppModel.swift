@@ -18,6 +18,10 @@ final class PithAppModel {
     private(set) var statusMessage = "点击开始，或按快捷键说话"
     private(set) var settingsMessage = ""
     private(set) var apiKeyIsConfigured = false
+    private(set) var transcriptionAPIKeyIsConfigured = false
+    private(set) var isTestingConnection = false
+    private(set) var connectionTestMessage = ""
+    private(set) var connectionTestSucceeded: Bool?
     private(set) var microphoneAuthorized = false
     private(set) var speechAuthorized = false
     private(set) var accessibilityAuthorized = false
@@ -98,6 +102,7 @@ final class PithAppModel {
     @ObservationIgnored private var processingTask: Task<Void, Never>?
     @ObservationIgnored private var insertionTask: Task<Void, Never>?
     @ObservationIgnored private var meterTask: Task<Void, Never>?
+    @ObservationIgnored private var connectionTestTask: Task<Void, Never>?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     @ObservationIgnored private var audioURL: URL?
     private var recordedMode: DictationMode = .dictate
@@ -272,7 +277,8 @@ final class PithAppModel {
     }
 
     func refreshReadiness() {
-        apiKeyIsConfigured = !(keychain.read()?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        apiKeyIsConfigured = !(keychain.read(slot: .primary)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        transcriptionAPIKeyIsConfigured = !(keychain.read(slot: .transcription)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         microphoneAuthorized = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         speechAuthorized = SFSpeechRecognizer.authorizationStatus() == .authorized
         accessibilityAuthorized = AXIsProcessTrusted()
@@ -285,21 +291,38 @@ final class PithAppModel {
         preparedTarget = PasteboardInserter.captureTarget(lastActiveApplication)
     }
 
-    func saveSettings(baseURL: String, transcriptionModel: String, textModel: String, apiKey: String,
-                      transcriptionSource: TranscriptionSource, speechLocale: String) {
+    func saveSettings(
+        baseURL: String,
+        transcriptionModel: String,
+        textModel: String,
+        apiKey: String,
+        transcriptionSource: TranscriptionSource,
+        speechLocale: String,
+        transcriptionBaseURL: String = "",
+        transcriptionAPIKey: String = "",
+        thinkingMode: ThinkingMode = .automatic
+    ) {
         let updated = ProviderConfiguration(
             baseURL: baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
             transcriptionModel: transcriptionModel.trimmingCharacters(in: .whitespacesAndNewlines),
             textModel: textModel.trimmingCharacters(in: .whitespacesAndNewlines),
-            transcriptionSource: transcriptionSource, speechLocale: speechLocale
+            transcriptionSource: transcriptionSource,
+            speechLocale: speechLocale,
+            transcriptionBaseURL: transcriptionBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            thinkingMode: thinkingMode
         )
         do {
             _ = try updated.validatedBaseURL()
+            if updated.transcriptionSource == .api {
+                _ = try updated.validatedTranscriptionBaseURL()
+            }
             guard (updated.transcriptionSource == .system || !updated.transcriptionModel.isEmpty), !updated.textModel.isEmpty else {
                 throw PithError.invalidConfiguration("转写模型和文本模型都不能为空。")
             }
             let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleanKey.isEmpty { try keychain.save(cleanKey) }
+            if !cleanKey.isEmpty { try keychain.save(cleanKey, slot: .primary) }
+            let cleanTranscriptionKey = transcriptionAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanTranscriptionKey.isEmpty { try keychain.save(cleanTranscriptionKey, slot: .transcription) }
             configuration = updated
             UserDefaults.standard.encode(updated, forKey: "providerConfiguration")
             refreshReadiness()
@@ -309,11 +332,89 @@ final class PithAppModel {
         }
     }
 
+    func testConnection(
+        baseURL: String,
+        transcriptionModel: String,
+        textModel: String,
+        apiKey: String,
+        transcriptionSource: TranscriptionSource,
+        speechLocale: String,
+        transcriptionBaseURL: String,
+        transcriptionAPIKey: String,
+        thinkingMode: ThinkingMode
+    ) {
+        connectionTestTask?.cancel()
+        let candidate = ProviderConfiguration(
+            baseURL: baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            transcriptionModel: transcriptionModel.trimmingCharacters(in: .whitespacesAndNewlines),
+            textModel: textModel.trimmingCharacters(in: .whitespacesAndNewlines),
+            transcriptionSource: transcriptionSource,
+            speechLocale: speechLocale,
+            transcriptionBaseURL: transcriptionBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            thinkingMode: thinkingMode
+        )
+        do {
+            _ = try candidate.validatedBaseURL()
+            if candidate.transcriptionSource == .api {
+                _ = try candidate.validatedTranscriptionBaseURL()
+            }
+            guard !candidate.textModel.isEmpty else {
+                throw PithError.invalidConfiguration("文本模型不能为空。")
+            }
+        } catch {
+            connectionTestSucceeded = false
+            connectionTestMessage = error.localizedDescription
+            return
+        }
+        let enteredPrimary = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedPrimary = enteredPrimary.isEmpty ? (keychain.read(slot: .primary) ?? "") : enteredPrimary
+        let enteredTranscription = transcriptionAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTranscription = enteredTranscription.isEmpty ? keychain.read(slot: .transcription) : enteredTranscription
+        guard !resolvedPrimary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            connectionTestSucceeded = false
+            connectionTestMessage = PithError.missingAPIKey.localizedDescription
+            return
+        }
+        isTestingConnection = true
+        connectionTestSucceeded = nil
+        connectionTestMessage = "正在测试连接…"
+        let client = ProviderClient(
+            configuration: candidate,
+            apiKey: resolvedPrimary,
+            transcriptionAPIKey: resolvedTranscription
+        )
+        connectionTestTask = Task { [weak self] in
+            do {
+                let result = try await client.testConnection()
+                guard let self, !Task.isCancelled else { return }
+                self.isTestingConnection = false
+                self.connectionTestSucceeded = true
+                self.connectionTestMessage = result.summary
+            } catch is CancellationError {
+                guard let self else { return }
+                self.isTestingConnection = false
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                self.isTestingConnection = false
+                self.connectionTestSucceeded = false
+                self.connectionTestMessage = error.localizedDescription
+            }
+        }
+    }
+
     func clearAPIKey() {
         do {
-            try keychain.delete()
+            try keychain.delete(slot: .primary)
             refreshReadiness()
             settingsMessage = "API Key 已从 Keychain 删除"
+        } catch { settingsMessage = error.localizedDescription }
+    }
+
+    func clearTranscriptionAPIKey() {
+        do {
+            try keychain.delete(slot: .transcription)
+            refreshReadiness()
+            settingsMessage = "独立转写 Key 已从 Keychain 删除，将复用文本 API Key"
         } catch { settingsMessage = error.localizedDescription }
     }
 
@@ -390,7 +491,12 @@ final class PithAppModel {
             fail(PithError.missingAPIKey.localizedDescription, id: id)
             return
         }
-        do { _ = try configuration.validatedBaseURL() }
+        do {
+            _ = try configuration.validatedBaseURL()
+            if recordedSpeechSource == .api {
+                _ = try configuration.validatedTranscriptionBaseURL()
+            }
+        }
         catch { fail(error.localizedDescription, id: id); return }
         statusMessage = "正在准备麦克风…"
         onRecordingWillStart?()
@@ -520,7 +626,11 @@ final class PithAppModel {
             statusMessage = input.isText ? "正在整理文字，无需重新录音…" : "正在识别，可按 Esc 取消"
         }
         notifySessionChange()
-        let provider = ProviderClient(configuration: configuration, apiKey: apiKey)
+        let provider = ProviderClient(
+            configuration: configuration,
+            apiKey: apiKey,
+            transcriptionAPIKey: keychain.read(slot: .transcription)
+        )
         let selectedMode = recordedMode
         let selectedOptions = recordedOptions
         let askContext = recordedAskContext
@@ -642,6 +752,7 @@ final class PithAppModel {
     }
 
     func shutdown() {
+        connectionTestTask?.cancel()
         cancel()
         PasteboardInserter.flushPendingRestore()
         hotkey?.invalidate()

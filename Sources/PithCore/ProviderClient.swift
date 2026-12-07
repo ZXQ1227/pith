@@ -1,18 +1,43 @@
 import Foundation
 
+public struct ConnectionTestResult: Equatable, Sendable {
+    public let textLatencyMs: Int
+    public let transcriptionCheckNote: String?
+
+    public init(textLatencyMs: Int, transcriptionCheckNote: String? = nil) {
+        self.textLatencyMs = textLatencyMs
+        self.transcriptionCheckNote = transcriptionCheckNote
+    }
+
+    public var summary: String {
+        let base = "文本接口连接成功（\(textLatencyMs) ms）"
+        guard let transcriptionCheckNote else { return base }
+        return "\(base)；\(transcriptionCheckNote)"
+    }
+}
+
 public struct ProviderClient: Sendable {
     private let configuration: ProviderConfiguration
     private let apiKey: String
+    private let transcriptionAPIKey: String
     private let session: URLSession
 
-    public init(configuration: ProviderConfiguration, apiKey: String, session: URLSession = .shared) {
+    public init(
+        configuration: ProviderConfiguration,
+        apiKey: String,
+        transcriptionAPIKey: String? = nil,
+        session: URLSession = .shared
+    ) {
         self.configuration = configuration
-        self.apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPrimary = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTranscription = transcriptionAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.apiKey = cleanPrimary
+        self.transcriptionAPIKey = cleanTranscription.isEmpty ? cleanPrimary : cleanTranscription
         self.session = session
     }
 
     public func process(audioURL: URL, mode: DictationMode, options: ProcessingOptions = .init()) async throws -> ProviderResult {
-        guard !apiKey.isEmpty else { throw PithError.missingAPIKey }
+        guard !apiKey.isEmpty, !transcriptionAPIKey.isEmpty else { throw PithError.missingAPIKey }
         let transcription = try await transcribe(audioURL: audioURL, options: options)
         return try await process(transcription: transcription, mode: mode, options: options)
     }
@@ -37,8 +62,8 @@ public struct ProviderClient: Sendable {
     }
 
     public func transcribe(audioURL: URL, options: ProcessingOptions = .init()) async throws -> String {
-        guard !apiKey.isEmpty else { throw PithError.missingAPIKey }
-        let baseURL = try configuration.validatedBaseURL()
+        guard !transcriptionAPIKey.isEmpty else { throw PithError.missingAPIKey }
+        let baseURL = try configuration.validatedTranscriptionBaseURL()
         let fileData: Data
         do {
             fileData = try Data(contentsOf: audioURL)
@@ -61,7 +86,7 @@ public struct ProviderClient: Sendable {
         var request = URLRequest(url: try endpoint("audio/transcriptions", baseURL: baseURL))
         request.httpMethod = "POST"
         request.timeoutInterval = 90
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("Bearer \(transcriptionAPIKey)", forHTTPHeaderField: "Authorization")
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
 
@@ -71,6 +96,38 @@ public struct ProviderClient: Sendable {
             throw PithError.invalidResponse
         }
         return response.text
+    }
+
+    /// Verifies text model reachability and credentials with a minimal completion request,
+    /// plus a lightweight models probe when an independent transcription endpoint is configured.
+    public func testConnection() async throws -> ConnectionTestResult {
+        guard !apiKey.isEmpty else { throw PithError.missingAPIKey }
+        let start = ContinuousClock.now
+        _ = try await complete(
+            system: "Reply with OK.",
+            source: Data("ping".utf8),
+            maxTokens: 8,
+            timeout: 20
+        )
+        let elapsed = ContinuousClock.now - start
+        let latencyMs = max(1, Int(elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
+
+        var transcriptionNote: String?
+        if configuration.transcriptionSource == .api, configuration.usesSeparateTranscriptionEndpoint {
+            guard !transcriptionAPIKey.isEmpty else { throw PithError.missingAPIKey }
+            let transcriptionBaseURL = try configuration.validatedTranscriptionBaseURL()
+            var probe = URLRequest(url: try endpoint("models", baseURL: transcriptionBaseURL))
+            probe.httpMethod = "GET"
+            probe.timeoutInterval = 15
+            probe.setValue("Bearer \(transcriptionAPIKey)", forHTTPHeaderField: "Authorization")
+            do {
+                _ = try await send(probe)
+                transcriptionNote = "转写接口鉴权正常"
+            } catch let PithError.provider(message) where message.contains("HTTP 404") || message.contains("HTTP 405") {
+                transcriptionNote = "转写接口可达（未开放 /models 探测）"
+            }
+        }
+        return ConnectionTestResult(textLatencyMs: latencyMs, transcriptionCheckNote: transcriptionNote)
     }
 
     public func refine(_ transcription: String, mode: DictationMode, options: ProcessingOptions = .init()) async throws -> String {
@@ -92,7 +149,12 @@ public struct ProviderClient: Sendable {
         return try AskResult.decode(content, context: context)
     }
 
-    private func complete(system: String, source: Data) async throws -> String {
+    private func complete(
+        system: String,
+        source: Data,
+        maxTokens: Int? = nil,
+        timeout: TimeInterval = 90
+    ) async throws -> String {
         guard !apiKey.isEmpty else { throw PithError.missingAPIKey }
         try Task.checkCancellation()
         let baseURL = try configuration.validatedBaseURL()
@@ -103,11 +165,12 @@ public struct ProviderClient: Sendable {
                 ChatMessage(role: "user", content: String(decoding: source, as: UTF8.self)),
             ],
             temperature: 0,
-            thinking: baseURL.host == "api.deepseek.com" ? ThinkingConfiguration(type: "disabled") : nil
+            maxTokens: maxTokens,
+            thinking: configuration.shouldDisableThinking(for: baseURL) ? ThinkingConfiguration(type: "disabled") : nil
         )
         var request = URLRequest(url: try endpoint("chat/completions", baseURL: baseURL))
         request.httpMethod = "POST"
-        request.timeoutInterval = 90
+        request.timeoutInterval = timeout
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(payload)
@@ -189,7 +252,13 @@ private struct ChatCompletionRequest: Encodable {
     let model: String
     let messages: [ChatMessage]
     let temperature: Double
+    let maxTokens: Int?
     let thinking: ThinkingConfiguration?
+
+    enum CodingKeys: String, CodingKey {
+        case model, messages, temperature, thinking
+        case maxTokens = "max_tokens"
+    }
 }
 
 private struct ThinkingConfiguration: Encodable {

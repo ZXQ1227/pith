@@ -140,9 +140,117 @@ struct ProviderWorkflowTests {
         let migrated = try JSONDecoder().decode(ProviderConfiguration.self, from: old)
         #expect(migrated.transcriptionSource == .api)
         #expect(migrated.speechLocale == "zh-CN")
-        let current = ProviderConfiguration(baseURL: "https://api.deepseek.com", textModel: "deepseek-v4-pro",
-                                            transcriptionSource: .system, speechLocale: "en-US")
+        #expect(migrated.transcriptionBaseURL == "")
+        #expect(migrated.thinkingMode == .automatic)
+        #expect(!migrated.usesSeparateTranscriptionEndpoint)
+        #expect(try migrated.validatedTranscriptionBaseURL() == migrated.validatedBaseURL())
+
+        let current = ProviderConfiguration(
+            baseURL: "https://api.deepseek.com",
+            transcriptionModel: "whisper-large-v3-turbo",
+            textModel: "deepseek-chat",
+            transcriptionSource: .api,
+            speechLocale: "en-US",
+            transcriptionBaseURL: "https://api.groq.com/openai/v1",
+            thinkingMode: .disabled
+        )
+        #expect(current.usesSeparateTranscriptionEndpoint)
+        #expect(try current.validatedTranscriptionBaseURL().host == "api.groq.com")
         #expect(try JSONDecoder().decode(ProviderConfiguration.self, from: JSONEncoder().encode(current)) == current)
+    }
+
+    @Test("separate transcription endpoint and key route audio independently from text model")
+    func separateTranscriptionProvider() async throws {
+        let textFixture = try ProviderFixture()
+        let asrFixture = try ProviderFixture()
+        defer { textFixture.cleanup(); asrFixture.cleanup() }
+
+        let config = ProviderConfiguration(
+            baseURL: "https://\(textFixture.host)/v1",
+            transcriptionModel: "whisper-large-v3-turbo",
+            textModel: "deepseek-chat",
+            transcriptionSource: .api,
+            transcriptionBaseURL: "https://\(asrFixture.host)/openai/v1",
+            thinkingMode: .disabled
+        )
+        let client = ProviderClient(
+            configuration: config,
+            apiKey: "primary-text-key",
+            transcriptionAPIKey: "separate-asr-key",
+            session: textFixture.session
+        )
+
+        let result = try await client.process(audioURL: textFixture.audioURL, mode: .dictate)
+        #expect(result.transcription == "你好")
+        #expect(result.text == "こんにちは")
+        #expect(asrFixture.stub.requests.count == 1)
+        #expect(asrFixture.stub.requests[0].url?.path == "/openai/v1/audio/transcriptions")
+        #expect(asrFixture.stub.requests[0].value(forHTTPHeaderField: "Authorization") == "Bearer separate-asr-key")
+        #expect(textFixture.stub.requests.count == 1)
+        #expect(textFixture.stub.requests[0].url?.path == "/v1/chat/completions")
+        #expect(textFixture.stub.requests[0].value(forHTTPHeaderField: "Authorization") == "Bearer primary-text-key")
+        let body = try #require(textFixture.stub.requests[0].httpBody)
+        let payload = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect((payload["thinking"] as? [String: String])?["type"] == "disabled")
+    }
+
+    @Test("thinking mode respects explicit override on any host")
+    func thinkingModeOverrides() throws {
+        let deepSeekURL = URL(string: "https://api.deepseek.com")!
+        let proxyURL = URL(string: "https://relay.example.test/v1")!
+
+        #expect(ProviderConfiguration(thinkingMode: .automatic).shouldDisableThinking(for: deepSeekURL))
+        #expect(!ProviderConfiguration(thinkingMode: .automatic).shouldDisableThinking(for: proxyURL))
+        #expect(ProviderConfiguration(thinkingMode: .disabled).shouldDisableThinking(for: proxyURL))
+        #expect(!ProviderConfiguration(thinkingMode: .modelDefault).shouldDisableThinking(for: deepSeekURL))
+    }
+
+    @Test("connection test checks text completion and probes separate transcription host safely")
+    func connectionTestWorkflow() async throws {
+        let textFixture = try ProviderFixture()
+        let asrFixture = try ProviderFixture()
+        defer { textFixture.cleanup(); asrFixture.cleanup() }
+
+        let config = ProviderConfiguration(
+            baseURL: "https://\(textFixture.host)/v1",
+            transcriptionModel: "whisper-large-v3-turbo",
+            textModel: "deepseek-chat",
+            transcriptionSource: .api,
+            transcriptionBaseURL: "https://\(asrFixture.host)/openai/v1"
+        )
+        let client = ProviderClient(
+            configuration: config,
+            apiKey: "primary-key",
+            transcriptionAPIKey: "asr-key",
+            session: textFixture.session
+        )
+
+        let outcome = try await client.testConnection()
+        #expect(outcome.textLatencyMs >= 1)
+        #expect(outcome.transcriptionCheckNote == "转写接口鉴权正常")
+        #expect(outcome.summary.contains("文本接口连接成功"))
+        #expect(textFixture.stub.requests.count == 1)
+        let body = try #require(textFixture.stub.requests[0].httpBody)
+        let payload = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(payload["max_tokens"] as? Int == 8)
+        #expect(asrFixture.stub.requests.count == 1)
+        #expect(asrFixture.stub.requests[0].httpMethod == "GET")
+        #expect(asrFixture.stub.requests[0].url?.path == "/openai/v1/models")
+        #expect(asrFixture.stub.requests[0].value(forHTTPHeaderField: "Authorization") == "Bearer asr-key")
+    }
+
+    @Test("presets and speech locales are all valid configurations")
+    func presetsAndLocalesValid() throws {
+        #expect(ProviderConfiguration.presets.count >= 3)
+        for preset in ProviderConfiguration.presets {
+            _ = try preset.configuration.validatedBaseURL()
+            if preset.configuration.transcriptionSource == .api {
+                _ = try preset.configuration.validatedTranscriptionBaseURL()
+                #expect(!preset.configuration.transcriptionModel.isEmpty)
+            }
+            #expect(!preset.configuration.textModel.isEmpty)
+        }
+        #expect(ProviderConfiguration.supportedSpeechLocales.count >= 8)
     }
 
     @Test("dictionary is sent to both endpoints and chosen translation language reaches the model")
@@ -288,6 +396,11 @@ private final class ProviderStub: @unchecked Sendable {
         if isTranscription {
             return scenario == .transcriptionFailure
                 ? (503, Data("{}".utf8)) : (200, Data(#"{"text":"你好"}"#.utf8))
+        }
+        if request.url?.path.hasSuffix("/models") == true {
+            return scenario == .authenticationFailure
+                ? (401, Data(#"{"error":{"message":"Invalid key"}}"#.utf8))
+                : (200, Data(#"{"data":[{"id":"whisper-large-v3-turbo"}]}"#.utf8))
         }
         switch scenario {
         case .askReplacement:

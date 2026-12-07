@@ -59,25 +59,130 @@ public enum TranscriptionSource: String, CaseIterable, Codable, Identifiable, Se
     public var title: String { self == .system ? "macOS 系统语音识别" : "API 语音转写" }
 }
 
+public enum ThinkingMode: String, CaseIterable, Codable, Identifiable, Sendable {
+    case automatic
+    case disabled
+    case modelDefault
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .automatic: "自动（DeepSeek 禁用思考）"
+        case .disabled: "始终禁用思考（降低延迟）"
+        case .modelDefault: "使用模型默认设置"
+        }
+    }
+}
+
+public struct SpeechLocaleOption: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+
+    public init(id: String, title: String) {
+        self.id = id
+        self.title = title
+    }
+}
+
+public struct ProviderPreset: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let subtitle: String
+    public let configuration: ProviderConfiguration
+
+    public init(id: String, title: String, subtitle: String, configuration: ProviderConfiguration) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.configuration = configuration
+    }
+}
+
 public struct ProviderConfiguration: Codable, Equatable, Sendable {
+    public static let supportedSpeechLocales: [SpeechLocaleOption] = [
+        .init(id: "zh-CN", title: "普通话（中国大陆）"),
+        .init(id: "zh-TW", title: "國語（台灣）"),
+        .init(id: "zh-HK", title: "粵語（香港）"),
+        .init(id: "en-US", title: "English (US)"),
+        .init(id: "en-GB", title: "English (UK)"),
+        .init(id: "ja-JP", title: "日本語"),
+        .init(id: "ko-KR", title: "한국어"),
+        .init(id: "fr-FR", title: "Français"),
+        .init(id: "de-DE", title: "Deutsch"),
+        .init(id: "es-ES", title: "Español"),
+    ]
+
+    public static let presets: [ProviderPreset] = [
+        .init(
+            id: "deepseek-system",
+            title: "DeepSeek + 系统语音识别",
+            subtitle: "只需 DeepSeek API Key，音频由 macOS 识别",
+            configuration: ProviderConfiguration(
+                baseURL: "https://api.deepseek.com",
+                transcriptionModel: "gpt-4o-mini-transcribe",
+                textModel: "deepseek-chat",
+                transcriptionSource: .system,
+                speechLocale: "zh-CN",
+                transcriptionBaseURL: "",
+                thinkingMode: .automatic
+            )
+        ),
+        .init(
+            id: "openai-all-in-one",
+            title: "OpenAI 一体化",
+            subtitle: "单 Key 同时完成 API 转写与文本整理",
+            configuration: ProviderConfiguration(
+                baseURL: "https://api.openai.com/v1",
+                transcriptionModel: "gpt-4o-mini-transcribe",
+                textModel: "gpt-4.1-mini",
+                transcriptionSource: .api,
+                speechLocale: "zh-CN",
+                transcriptionBaseURL: "",
+                thinkingMode: .modelDefault
+            )
+        ),
+        .init(
+            id: "groq-asr-deepseek-text",
+            title: "Groq 转写 + DeepSeek 文本",
+            subtitle: "独立高速 Whisper API 转写，DeepSeek 整理文本",
+            configuration: ProviderConfiguration(
+                baseURL: "https://api.deepseek.com",
+                transcriptionModel: "whisper-large-v3-turbo",
+                textModel: "deepseek-chat",
+                transcriptionSource: .api,
+                speechLocale: "zh-CN",
+                transcriptionBaseURL: "https://api.groq.com/openai/v1",
+                thinkingMode: .automatic
+            )
+        ),
+    ]
+
     public var baseURL: String
     public var transcriptionModel: String
     public var textModel: String
     public var transcriptionSource: TranscriptionSource
     public var speechLocale: String
+    /// Optional independent endpoint for POST /audio/transcriptions. Empty reuses `baseURL`.
+    public var transcriptionBaseURL: String
+    public var thinkingMode: ThinkingMode
 
     public init(
         baseURL: String = "https://api.openai.com/v1",
         transcriptionModel: String = "gpt-4o-mini-transcribe",
         textModel: String = "gpt-4.1-mini",
         transcriptionSource: TranscriptionSource = .api,
-        speechLocale: String = "zh-CN"
+        speechLocale: String = "zh-CN",
+        transcriptionBaseURL: String = "",
+        thinkingMode: ThinkingMode = .automatic
     ) {
         self.baseURL = baseURL
         self.transcriptionModel = transcriptionModel
         self.textModel = textModel
         self.transcriptionSource = transcriptionSource
         self.speechLocale = speechLocale
+        self.transcriptionBaseURL = transcriptionBaseURL
+        self.thinkingMode = thinkingMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -87,16 +192,40 @@ public struct ProviderConfiguration: Codable, Equatable, Sendable {
         textModel = try values.decode(String.self, forKey: .textModel)
         transcriptionSource = try values.decodeIfPresent(TranscriptionSource.self, forKey: .transcriptionSource) ?? .api
         speechLocale = try values.decodeIfPresent(String.self, forKey: .speechLocale) ?? "zh-CN"
+        transcriptionBaseURL = try values.decodeIfPresent(String.self, forKey: .transcriptionBaseURL) ?? ""
+        thinkingMode = try values.decodeIfPresent(ThinkingMode.self, forKey: .thinkingMode) ?? .automatic
+    }
+
+    public var usesSeparateTranscriptionEndpoint: Bool {
+        !transcriptionBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     public func validatedBaseURL() throws -> URL {
-        guard let url = URL(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+        try Self.validateURLString(baseURL, label: "API 地址")
+    }
+
+    public func validatedTranscriptionBaseURL() throws -> URL {
+        let trimmed = transcriptionBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return try validatedBaseURL() }
+        return try Self.validateURLString(trimmed, label: "转写 API 地址")
+    }
+
+    public func shouldDisableThinking(for url: URL) -> Bool {
+        switch thinkingMode {
+        case .automatic: url.host?.lowercased() == "api.deepseek.com"
+        case .disabled: true
+        case .modelDefault: false
+        }
+    }
+
+    private static func validateURLString(_ rawValue: String, label: String) throws -> URL {
+        guard let url = URL(string: rawValue.trimmingCharacters(in: .whitespacesAndNewlines)),
               let scheme = url.scheme?.lowercased(),
               ["https", "http"].contains(scheme),
               url.host != nil,
               url.query == nil,
               url.fragment == nil else {
-            throw PithError.invalidConfiguration("API 地址必须是有效的 HTTP 或 HTTPS URL。")
+            throw PithError.invalidConfiguration("\(label)必须是有效的 HTTP 或 HTTPS URL。")
         }
         return url
     }

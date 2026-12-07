@@ -515,11 +515,14 @@ private func durationText(_ duration: TimeInterval) -> String {
 struct SettingsView: View {
     @Bindable var model: PithAppModel
     @State private var baseURL = ""
+    @State private var transcriptionBaseURL = ""
     @State private var transcriptionModel = ""
     @State private var textModel = ""
     @State private var apiKey = ""
+    @State private var transcriptionAPIKey = ""
     @State private var transcriptionSource: TranscriptionSource = .api
     @State private var speechLocale = "zh-CN"
+    @State private var thinkingMode: ThinkingMode = .automatic
 
     var body: some View {
         Form {
@@ -559,40 +562,121 @@ struct SettingsView: View {
             }
 
             Section("API") {
+                HStack {
+                    Text("快速预设")
+                    Spacer()
+                    Menu("套用服务商预设…") {
+                        ForEach(ProviderConfiguration.presets) { preset in
+                            Button {
+                                applyPreset(preset)
+                            } label: {
+                                Text("\(preset.title)（\(preset.subtitle)）")
+                            }
+                        }
+                    }
+                    .fixedSize()
+                }
                 Picker("语音识别方式", selection: $transcriptionSource) {
                     ForEach(TranscriptionSource.allCases) { Text($0.title).tag($0) }
                 }
                 if transcriptionSource == .system {
                     Picker("说话语言", selection: $speechLocale) {
-                        Text("普通话（中国大陆）").tag("zh-CN")
-                        Text("English (US)").tag("en-US")
-                        Text("日本語").tag("ja-JP")
-                        Text("粤语（香港）").tag("zh-HK")
+                        ForEach(ProviderConfiguration.supportedSpeechLocales) { option in
+                            Text(option.title).tag(option.id)
+                        }
                     }
                     Text("系统先将语音转成文字，再由下面的模型整理或翻译，无需转写 API Key。")
                         .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    TextField("转写模型", text: $transcriptionModel)
+                    TextField("转写 Base URL（可选，留空复用下方地址）", text: $transcriptionBaseURL)
+                    SecureField(
+                        model.transcriptionAPIKeyIsConfigured
+                            ? "独立转写 Key 已保存，输入可替换"
+                            : "独立转写 API Key（可选，留空复用文本 Key）",
+                        text: $transcriptionAPIKey
+                    )
+                    if model.transcriptionAPIKeyIsConfigured {
+                        HStack {
+                            Spacer()
+                            Button("清除独立转写 Key", role: .destructive) {
+                                model.clearTranscriptionAPIKey()
+                                transcriptionAPIKey = ""
+                            }
+                            .controlSize(.small)
+                        }
+                    }
                 }
-                TextField("Base URL", text: $baseURL)
-                if transcriptionSource == .api { TextField("转写模型", text: $transcriptionModel) }
+                TextField("文本 Base URL", text: $baseURL)
                 TextField("文本模型", text: $textModel)
-                SecureField(model.apiKeyIsConfigured ? "API Key 已保存，输入可替换" : "API Key", text: $apiKey)
+                Picker("推理思考模式", selection: $thinkingMode) {
+                    ForEach(ThinkingMode.allCases) { Text($0.title).tag($0) }
+                }
+                SecureField(model.apiKeyIsConfigured ? "API Key 已保存，输入可替换" : "文本 API Key", text: $apiKey)
                 Text(transcriptionSource == .system
                      ? "Key 保存在 macOS Keychain。仅识别后的文字和词典发送到模型 API；语音识别由 macOS 处理。"
-                     : "Key 保存在 macOS Keychain；录音和文本仅发送到以上地址。")
+                     : "Key 保存在 macOS Keychain；录音仅发送到转写地址，文本仅发送到文本地址。")
                     .font(.caption).foregroundStyle(.secondary)
                 HStack {
                     if model.apiKeyIsConfigured {
                         Button("清除 Key", role: .destructive) { model.clearAPIKey() }
                     }
                     Spacer()
+                    Button {
+                        model.testConnection(
+                            baseURL: baseURL,
+                            transcriptionModel: transcriptionModel,
+                            textModel: textModel,
+                            apiKey: apiKey,
+                            transcriptionSource: transcriptionSource,
+                            speechLocale: speechLocale,
+                            transcriptionBaseURL: transcriptionBaseURL,
+                            transcriptionAPIKey: transcriptionAPIKey,
+                            thinkingMode: thinkingMode
+                        )
+                    } label: {
+                        if model.isTestingConnection {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("测试中…")
+                            }
+                        } else {
+                            Text("测试连接")
+                        }
+                    }
+                    .disabled(model.isTestingConnection)
                     Button("保存 API 设置") {
-                        model.saveSettings(baseURL: baseURL, transcriptionModel: transcriptionModel,
-                                           textModel: textModel, apiKey: apiKey,
-                                           transcriptionSource: transcriptionSource, speechLocale: speechLocale)
+                        model.saveSettings(
+                            baseURL: baseURL,
+                            transcriptionModel: transcriptionModel,
+                            textModel: textModel,
+                            apiKey: apiKey,
+                            transcriptionSource: transcriptionSource,
+                            speechLocale: speechLocale,
+                            transcriptionBaseURL: transcriptionBaseURL,
+                            transcriptionAPIKey: transcriptionAPIKey,
+                            thinkingMode: thinkingMode
+                        )
                         apiKey = ""
+                        transcriptionAPIKey = ""
                     }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
+                }
+                if !model.connectionTestMessage.isEmpty {
+                    Label(
+                        model.connectionTestMessage,
+                        systemImage: model.connectionTestSucceeded == true
+                            ? "checkmark.circle.fill"
+                            : (model.connectionTestSucceeded == false ? "exclamationmark.triangle.fill" : "network")
+                    )
+                    .font(.caption)
+                    .foregroundStyle(
+                        model.connectionTestSucceeded == true
+                            ? Color.green
+                            : (model.connectionTestSucceeded == false ? Color.orange : .secondary)
+                    )
+                    .textSelection(.enabled)
                 }
                 if !model.settingsMessage.isEmpty {
                     Text(model.settingsMessage).font(.caption).textSelection(.enabled)
@@ -620,15 +704,27 @@ struct SettingsView: View {
         .frame(minWidth: 520, idealWidth: 540, minHeight: 520, idealHeight: 700)
         .onAppear {
             baseURL = model.configuration.baseURL
+            transcriptionBaseURL = model.configuration.transcriptionBaseURL
             transcriptionModel = model.configuration.transcriptionModel
             textModel = model.configuration.textModel
             transcriptionSource = model.configuration.transcriptionSource
             speechLocale = model.configuration.speechLocale
+            thinkingMode = model.configuration.thinkingMode
             model.refreshReadiness()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.refreshReadiness()
         }
+    }
+
+    private func applyPreset(_ preset: ProviderPreset) {
+        let config = preset.configuration
+        baseURL = config.baseURL
+        transcriptionBaseURL = config.transcriptionBaseURL
+        transcriptionModel = config.transcriptionModel
+        textModel = config.textModel
+        transcriptionSource = config.transcriptionSource
+        thinkingMode = config.thinkingMode
     }
 
     private func permissionRow(_ title: String, granted: Bool, detail: String,
