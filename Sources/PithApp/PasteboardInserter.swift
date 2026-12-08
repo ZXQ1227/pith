@@ -84,6 +84,7 @@ enum PasteboardInserter {
     }
 
     private static var pendingRestore: PendingRestore?
+    static var hasPendingRestore: Bool { pendingRestore != nil }
 
     /// Captures identity and role only, never the contents of the focused field.
     static func captureTarget(_ app: NSRunningApplication?) -> InsertionTarget? {

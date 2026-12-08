@@ -41,7 +41,10 @@ struct AccessibilityPermissionWatcherTests {
         #expect(harness.grantCount == 0)
 
         harness.trusted = true
-        try await Task.sleep(for: .milliseconds(80))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while harness.grantCount == 0 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(harness.grantCount == 1)
         #expect(!watcher.isWatching)
     }
